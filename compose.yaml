@@ -1,0 +1,33 @@
+services:
+  gateway:
+    extends:
+      file: gateway.yaml
+      service: gateway
+  app:
+    depends_on:
+      - innovation
+    build: .
+    restart: unless-stopped
+    environment:
+      ANALYTICS_ORIGIN: ${ANALYTICS_ORIGIN:?}
+      CERTIFICATES_ORIGIN: ${CERTIFICATES_ORIGIN:?}
+      PIPELINE_ORIGIN: ${PIPELINE_ORIGIN:?}
+  innovation:
+    build:
+      context: .
+      dockerfile: Innovation.Dockerfile
+    restart: unless-stopped
+    volumes:
+      - innovation_data:/data
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:?}
+      COOLIFY_API_URL: ${COOLIFY_API_URL:-}
+      COOLIFY_TOKEN: ${COOLIFY_TOKEN:-}
+      COOLIFY_PROJECT_UUID: ${COOLIFY_PROJECT_UUID:-}
+      COOLIFY_SERVER_UUID: ${COOLIFY_SERVER_UUID:-}
+      COOLIFY_ENVIRONMENT: ${COOLIFY_ENVIRONMENT:-production}
+      COOLIFY_GITHUB_APP_UUID: ${COOLIFY_GITHUB_APP_UUID:-}
+      ZIP_STAGING_REPO: ${ZIP_STAGING_REPO:-}
+      ZIP_STAGING_TOKEN: ${ZIP_STAGING_TOKEN:-}
+volumes:
+  innovation_data:

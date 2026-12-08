@@ -1,0 +1,165 @@
+"""Innovation submissions. Only reachable through the authenticated workspace proxy."""
+from contextlib import contextmanager
+import base64
+import io
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+MAX_UPLOAD = 16 * 1024 * 1024
+REPO = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+
+
+def setting(key):
+    value = os.environ.get(key, "").strip()
+    if not value:
+        raise RuntimeError("Administrator setup required: " + key)
+    return value
+
+
+def stage_archive(data, submission):
+    repo = setting("ZIP_STAGING_REPO")
+    if not re.fullmatch(REPO, repo):
+        raise RuntimeError("Check ZIP_STAGING_REPO.")
+    token = setting("ZIP_STAGING_TOKEN")
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(data)) as archive:
+        root = Path(tmp)
+        files = [i for i in archive.infolist() if not i.is_dir()]
+        if not files or len(files) > 3000 or sum(i.file_size for i in files) > 64 * 1024**2:
+            raise ValueError("Use up to 3,000 files and 64 MiB uncompressed.")
+        names = [i.filename.split("/") for i in files]
+        strip = all(len(p) > 1 and p[0] == names[0][0] for p in names)
+        for entry, parts in zip(files, names):
+            if (any(p in ("", ".", "..") or p.lower() in (".git", ".github", ".gitmodules")
+                    or not re.fullmatch(r"[\w. @+()=-]+", p) for p in parts)
+                    or stat.S_ISLNK(entry.external_attr >> 16) or entry.flag_bits & 1):
+                raise ValueError("Archive contains an unsupported path, link or encrypted entry.")
+            target = root.joinpath(*(parts[1:] if strip else parts))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as f:
+                f.write(archive.read(entry))
+            if entry.external_attr >> 16 & 0o111:
+                target.chmod(0o755)
+        def git(*args, extra=None):
+            subprocess.run(["git", *args], cwd=root, check=True, timeout=90,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={**os.environ, **(extra or {})})
+        git("init", "-q")
+        git("add", "-f", "--", ".")
+        git("-c", "user.name=Innovation", "-c", "user.email=innovation@localhost",
+            "commit", "-qm", "Student submission")
+        auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
+        branch = "innovation/" + submission
+        git("push", "https://github.com/" + repo + ".git", "HEAD:refs/heads/" + branch,
+            extra={"GIT_CONFIG_COUNT":"1", "GIT_CONFIG_KEY_0":"http.https://github.com/.extraHeader",
+                   "GIT_CONFIG_VALUE_0":"Authorization: Basic " + auth, "GIT_TERMINAL_PROMPT":"0"})
+        return repo, branch
+
+
+def submit(env, student):
+    if env.get("HTTP_ORIGIN") != setting("APP_ORIGIN") or env.get("HTTP_X_INNOVATION") != "submit":
+        return 403, {"message":"Submit from the workspace form."}
+    length = int(env.get("CONTENT_LENGTH") or 0)
+    if not 0 < length <= MAX_UPLOAD:
+        return 413, {"message":"Select a project up to 16 MiB."}
+    ident = str(uuid.UUID(env.get("HTTP_X_REQUEST_ID", "")))
+    label = env.get("HTTP_X_PROJECT", "").strip()
+    port = int(env.get("HTTP_X_PORT", "0"))
+    pack = env.get("HTTP_X_BUILD", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,59}", label) or not 1 <= port <= 65535 or pack not in ("nixpacks","dockerfile","static"):
+        raise ValueError("Check the project name, build method and port.")
+    base = setting("COOLIFY_API_URL").rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("COOLIFY_API_URL must use HTTPS.")
+    token = setting("COOLIFY_TOKEN")
+    payload = dict(project_uuid=setting("COOLIFY_PROJECT_UUID"), server_uuid=setting("COOLIFY_SERVER_UUID"),
+                   environment_name=setting("COOLIFY_ENVIRONMENT"), name=label+"-"+ident[:8],
+                   ports_exposes=str(port), build_pack=pack, instant_deploy=True,
+                   is_auto_deploy_enabled=False, limits_memory="512m", limits_cpus="0.5")
+    content = env["wsgi.input"].read(length)
+    archive = env.get("CONTENT_TYPE") == "application/zip"
+    endpoint = "public"
+    if archive:
+        payload["github_app_uuid"] = setting("COOLIFY_GITHUB_APP_UUID")
+        setting("ZIP_STAGING_REPO")
+        setting("ZIP_STAGING_TOKEN")
+        endpoint = "private-github-app"
+    else:
+        repo = content.decode().strip().removesuffix("/").removesuffix(".git")
+        if not re.fullmatch("https://github.com/" + REPO, repo):
+            raise ValueError("Enter a public GitHub repository URL.")
+        branch = env.get("HTTP_X_BRANCH", "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,120}", branch) or ".." in branch:
+            raise ValueError("Enter a valid branch.")
+        payload.update(git_repository=repo, git_branch=branch)
+    with database() as db:
+        cursor = db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?)",
+                            (ident, student, label, "Submitting", ""))
+        if not cursor.rowcount:
+            return 409, {"message":"This request is already recorded. Check your submissions."}
+    try:
+        if archive:
+            repo, branch = stage_archive(content, ident)
+            payload.update(git_repository=repo, git_branch=branch)
+        req = Request(base+"/applications/"+endpoint, data=json.dumps(payload).encode(),
+                      headers={"Authorization":"Bearer "+token, "Content-Type":"application/json"})
+        with urlopen(req, timeout=45) as resp:
+            resource = json.load(resp)["uuid"]
+        state = "Accepted by Coolify"
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, zipfile.BadZipFile) as exc:
+        resource = ""
+        if isinstance(exc, HTTPError):
+            state = "Coolify returned HTTP " + str(exc.code)
+        elif isinstance(exc, (URLError, TimeoutError, KeyError)):
+            state = "Outcome unknown; check Coolify before resubmitting"
+        elif isinstance(exc, (ValueError, zipfile.BadZipFile)):
+            state = "Invalid source archive"
+        else:
+            state = "Submission failed; check source and server configuration"
+    with database() as db:
+        db.execute("UPDATE jobs SET state=?, resource=? WHERE id=?", (state,resource,ident))
+    return (202 if resource else 422), {"message": state}
+
+
+@contextmanager
+def database():
+    db = sqlite3.connect(os.environ.get("INNOVATION_DB","/data/jobs.db"), timeout=10)
+    db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, student TEXT, label TEXT, state TEXT, resource TEXT)")
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def application(env, start):
+    student = env.get("HTTP_X_FORWARDED_EMAIL")
+    try:
+        if not student:
+            code, result = 401, {"message":"Sign in through the workspace."}
+        elif env["PATH_INFO"] != "/innovation/api/submissions":
+            code, result = 404, {}
+        elif env["REQUEST_METHOD"] == "GET":
+            with database() as db:
+                rows = db.execute("SELECT label,state,resource FROM jobs WHERE student=? ORDER BY rowid DESC LIMIT 50",(student,)).fetchall()
+            code, result = 200, {"jobs":rows}
+        elif env["REQUEST_METHOD"] == "POST":
+            code, result = submit(env, student)
+        else:
+            code, result = 405, {}
+    except ValueError:
+        code, result = 400, {"message":"Check the project details and source."}
+    except RuntimeError as exc:
+        code, result = 503, {"message":str(exc)}
+    from http import HTTPStatus
+    start(str(code)+" "+HTTPStatus(code).phrase,[("Content-Type","application/json"),("Cache-Control","no-store")])
+    return [json.dumps(result).encode()]
