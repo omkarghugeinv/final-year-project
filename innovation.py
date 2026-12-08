@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import uuid
 import zipfile
+from urllib.parse import unquote
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -219,11 +220,24 @@ def submit(env, student):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,120}", branch) or ".." in branch:
             raise ValueError("Enter a valid branch.")
         payload.update(git_repository=repo, git_branch=branch)
+    parent = env.get("HTTP_X_PREVIOUS_SUBMISSION", "")
+    filename = unquote(env.get("HTTP_X_ARCHIVE_NAME", "")).replace("\\", "/").split("/")[-1][:255]
+    details = dict(source="zip" if archive else "github", repository="" if archive else repo,
+                   branch="" if archive else branch, filename=filename if archive else "",
+                   build=pack, port=port, submitted=datetime.now(timezone.utc).isoformat())
     with database() as db:
+        project = ident
+        if parent:
+            previous = db.execute("SELECT d.project FROM details d JOIN jobs j ON j.id=d.id "
+                                  "WHERE d.id=? AND j.student=?", (parent, student)).fetchone()
+            if not previous:
+                return 404, {"message":"Previous submission not found."}
+            project = previous[0]
         cursor = db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?)",
                             (ident, student, label, "Submitting", ""))
         if not cursor.rowcount:
             return 409, {"message":"This request is already recorded. Check your submissions."}
+        db.execute("INSERT INTO details VALUES (?,?,?)", (ident, project, json.dumps(details)))
     try:
         if archive:
             repo, branch, settings = stage_archive(content, ident, pack == "nixpacks")
@@ -231,6 +245,8 @@ def submit(env, student):
             payload.update(git_repository=repo, git_branch=branch)
         elif pack == "nixpacks":
             payload.update(public_settings(repo, branch))
+        details.update(effective_build=payload["build_pack"], effective_port=payload["ports_exposes"],
+                       publish_directory=payload.get("publish_directory", ""))
         req = Request(base+"/applications/"+endpoint, data=json.dumps(payload).encode(),
                       headers={"Authorization":"Bearer "+token, "Content-Type":"application/json"})
         with urlopen(req, timeout=45) as resp:
@@ -247,6 +263,7 @@ def submit(env, student):
         else:
             state = "Submission failed; check source and server configuration"
     with database() as db:
+        db.execute("UPDATE details SET config=? WHERE id=?", (json.dumps(details), ident))
         db.execute("UPDATE jobs SET state=?, resource=? WHERE id=?", (state,resource,ident))
     return (202 if resource else 422), {"message": submission_message(state)}
 
@@ -255,6 +272,7 @@ def submit(env, student):
 def database():
     db = sqlite3.connect(os.environ.get("INNOVATION_DB","/data/jobs.db"), timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, student TEXT, label TEXT, state TEXT, resource TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS details (id TEXT PRIMARY KEY, project TEXT NOT NULL, config TEXT NOT NULL)")
     try:
         with db:
             yield db
@@ -265,7 +283,8 @@ def database():
 def deployed_apps():
     with database() as db:
         db.execute("CREATE TABLE IF NOT EXISTS published (resource TEXT PRIMARY KEY, url TEXT NOT NULL)")
-        jobs = db.execute("SELECT resource, label FROM jobs WHERE resource <> '' ORDER BY rowid DESC").fetchall()
+        jobs = db.execute("SELECT resource, label, COALESCE(d.project,j.id) FROM jobs j "
+                          "LEFT JOIN details d ON d.id=j.id WHERE resource <> '' ORDER BY j.rowid DESC").fetchall()
         if not jobs:
             return 200, {"apps": []}
     req = Request(setting("COOLIFY_API_URL").rstrip("/") + "/applications",
@@ -278,22 +297,25 @@ def deployed_apps():
         stale = True
     ready_urls = {}
     if not stale:
-        for resource, _ in jobs:
+        for resource, _, _ in jobs:
             app = resources.get(resource, {})
             url = public_url(app)
             if url and deployment_status(app.get("status")) == "Running" and initial_https_ready(url):
                 ready_urls[resource] = url
     with database() as db:
         if not stale:
-            for resource, _ in jobs:
+            for resource, _, _ in jobs:
                 url = ready_urls.get(resource)
                 if url:
                     db.execute("INSERT OR REPLACE INTO published VALUES (?, ?)", (resource, url))
                 else:
                     db.execute("DELETE FROM published WHERE resource=?", (resource,))
         urls = dict(db.execute("SELECT resource, url FROM published"))
-    return 200, {"apps": [{"name": name, "url": urls[key]} for key, name in jobs if key in urls],
-                 "stale": stale}
+    apps = {}
+    for resource, name, project in jobs:
+        if resource in urls and project not in apps:
+            apps[project] = {"name": name, "url": urls[resource]}
+    return 200, {"apps": list(apps.values()), "stale": stale}
 
 
 def public_url(app):
@@ -328,8 +350,11 @@ def application(env, start):
             code, result = 404, {}
         elif env["REQUEST_METHOD"] == "GET":
             with database() as db:
-                rows = db.execute("SELECT label,state,CASE WHEN resource<>'' THEN id ELSE '' END FROM jobs WHERE student=? ORDER BY rowid DESC LIMIT 50",(student,)).fetchall()
-            code, result = 200, {"jobs":[(name, submission_message(state), ident) for name, state, ident in rows]}
+                rows = db.execute("SELECT label,state,resource,j.id,d.config FROM jobs j LEFT JOIN details d ON d.id=j.id "
+                                  "WHERE student=? ORDER BY j.rowid DESC LIMIT 50",(student,)).fetchall()
+            code, result = 200, {"jobs":[(name, submission_message(state), ident if resource else "",
+                                          dict(json.loads(config), id=ident) if config else None)
+                                         for name, state, resource, ident, config in rows]}
         elif env["REQUEST_METHOD"] == "POST":
             if student.strip().casefold() != "support@xplain.in":
                 code, result = 403, {"message":"Deployment is restricted to the demo account."}

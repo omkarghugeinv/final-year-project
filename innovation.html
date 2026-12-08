@@ -3,17 +3,26 @@
 <title>Innovation · Department Workspace</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f7f7fb;color:#24233d;font:1rem/1.55 system-ui,sans-serif}header{background:white;border-bottom:1px solid #dedde7}nav,main{max-width:55rem;margin:auto;padding:1.2rem}nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}nav strong{margin-right:auto}a{color:inherit}h1{font-size:clamp(2.6rem,7vw,4rem);letter-spacing:-.06em;margin:1.5rem 0 0}form,article{background:white;border:1px solid #dedde7;padding:1.5rem;border-radius:16px}label{display:block;margin:.8rem 0 .35rem;font-weight:600}input,select,button{font:inherit;padding:.6rem;border:1px solid #9996af;border-radius:7px}input,select{width:100%}button{background:#353053;color:white;cursor:pointer;margin-top:1.2rem}button:disabled{opacity:.65}small{display:block;color:#565569}li{margin:.6rem 0;overflow-wrap:anywhere}output{display:block;margin-top:.75rem}main{padding-bottom:4rem}
+main{max-width:46rem}main>p{margin:.35rem 0 1.5rem;color:#565569}
+details{margin-top:1rem}summary{cursor:pointer;font-weight:600}
+#history ul{list-style:none;margin:0;padding:0}#history li{padding:1rem 0;margin:0}
+#history li+li{border-top:1px solid #dedde7}#history details{margin-top:.35rem}
+#history summary{font-size:.9rem;color:#554982}#history button,#cancelEdit{background:white;color:#353053;margin:.5rem .5rem 0 0}
+dl{display:grid;grid-template-columns:minmax(6rem,auto) 1fr;gap:.3rem 1rem;margin:.7rem 0}
+dt{color:#565569}dd{margin:0;overflow-wrap:anywhere}
 </style>
 <header><nav><strong>Department Workspace</strong><a href="/#apps">Applications</a><b aria-current="page">Innovation</b></nav></header>
 <main><h1>Innovation</h1><p>Submit your project to build and host it on the workspace server.</p>
 <form id="submission">
 <label for="title">Project name</label><input id="title" maxlength="60" required pattern="[A-Za-z0-9][A-Za-z0-9 _\-]{0,59}">
 <label for="source">Project source</label><select id="source"><option value="github">Public GitHub repository</option><option value="zip">ZIP archive</option></select>
-<div id="gitFields"><label for="repository">GitHub URL</label><input type="url" id="repository" placeholder="https://github.com/team/project" required><label for="branch">Branch</label><input id="branch" value="main" required></div>
+<div id="gitFields"><label for="repository">GitHub URL</label><input type="url" id="repository" placeholder="https://github.com/team/project" required></div>
 <div id="zipFields" hidden><label for="archive">Project ZIP</label><input type="file" id="archive" accept=".zip" disabled><small>Up to 16 MiB. Upload source files only. The workspace stores them in a private department GitHub repository.</small></div>
+<details id="settings"><summary>Deployment settings</summary>
+<div id="branchField"><label for="branch">Branch</label><input id="branch" value="main" required></div>
 <label for="build">Build method</label><select id="build"><option value="nixpacks">Automatic build</option><option value="dockerfile">Project Dockerfile</option><option value="static">Static website</option></select>
 <label for="port">Application port</label><input type="number" id="port" min="1" max="65535" value="3000" required>
-<button>Submit for deployment</button><output id="status" aria-live="polite"></output></form>
+</details><button id="deploy">Deploy</button> <button type="button" id="cancelEdit" hidden>Cancel edit</button><output id="status" aria-live="polite"></output></form>
 <h2>Your submissions</h2><article id="history" aria-live="polite">Loading…</article></main>
 <script>
 const byId = id => document.getElementById(id);
@@ -21,10 +30,41 @@ const endpoint = '/innovation/api/submissions';
 let requestId = crypto.randomUUID();
 let historyVersion = 0;
 let historyTimer;
+let previousSubmission = '';
+const builds = {nixpacks:'Automatic build', static:'Static website', dockerfile:'Project Dockerfile'};
+function resetForm() {
+  byId('submission').reset();
+  previousSubmission = '';
+  byId('deploy').textContent = 'Deploy';
+  byId('cancelEdit').hidden = true;
+  byId('settings').open = false;
+  byId('source').onchange();
+  requestId = crypto.randomUUID();
+}
+byId('cancelEdit').onclick = () => { resetForm(); byId('status').textContent = ''; };
+byId('submission').addEventListener('invalid', event => {
+  if (byId('settings').contains(event.target)) byId('settings').open = true;
+}, true);
+function editVersion(name, config) {
+  resetForm();
+  previousSubmission = config.id;
+  byId('title').value = name;
+  byId('source').value = config.source;
+  byId('source').onchange();
+  byId('repository').value = config.repository;
+  byId('branch').value = config.branch || 'main';
+  byId('port').value = config.port;
+  byId('build').value = config.build;
+  byId('deploy').textContent = 'Deploy new version';
+  byId('cancelEdit').hidden = false;
+  byId('status').textContent = config.source === 'zip' ? 'Choose a project ZIP for this version.' : '';
+  byId('title').focus();
+}
 byId('submission').oninput = () => { requestId = crypto.randomUUID(); };
 byId('source').onchange = () => {
   const zipped = byId('source').value === 'zip';
   byId('gitFields').hidden = zipped; byId('zipFields').hidden = !zipped;
+  byId('branchField').hidden = zipped;
   for (const id of ['repository','branch']) byId(id).disabled = zipped;
   byId('archive').disabled = !zipped; byId('archive').required = zipped;
 };
@@ -40,13 +80,44 @@ async function historyList() {
     if (version !== historyVersion) return;
     const list = document.createElement('ul');
     const refresh = [];
-    for (const [name,state,resource] of jobs) {
+    for (const [name,state,resource,config] of jobs) {
       const item = document.createElement('li');
-      item.textContent = name + ' — ' + state;
+      const title = document.createElement('strong');
+      title.textContent = name;
+      const detail = document.createElement('span');
+      detail.textContent = ' · ' + state;
+      const panel = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = 'View details';
+      panel.append(summary);
+      item.append(title, detail, panel);
+      if (config) {
+        const list = document.createElement('dl');
+        const fields = [
+          ['Submitted',new Date(config.submitted).toLocaleString()],
+          ['Source',config.source === 'zip' ? config.filename || 'ZIP archive' : config.repository],
+          ['Branch',config.branch], ['Build method',builds[config.build]], ['Requested port',config.port],
+          ['Publish directory',config.publish_directory],
+          ['Serving port',String(config.port) !== config.effective_port && config.effective_port],
+          ['Detected build',config.effective_build !== config.build && builds[config.effective_build]]
+        ];
+        for (const [label,value] of fields) {
+          if (!value) continue;
+          const term = document.createElement('dt'), description = document.createElement('dd');
+          term.textContent = label; description.textContent = value; list.append(term,description);
+        }
+        const edit = document.createElement('button');
+        edit.textContent = 'Edit and redeploy';
+        edit.onclick = () => editVersion(name,config);
+        panel.append(list,edit);
+      } else {
+        const note = document.createElement('small');
+        note.textContent = 'Settings were not recorded for this submission.';
+        panel.append(note);
+      }
       if (resource) {
         const check = document.createElement('button');
         check.textContent = 'Check deployment';
-        const detail = document.createElement('span');
         const checked = document.createElement('small');
         let timer;
         async function update(manual = false) {
@@ -72,7 +143,7 @@ async function historyList() {
               link.rel = 'noopener noreferrer';
               detail.append(' · ', link);
             }
-            if (manual) checked.textContent = 'Checked at ' + new Date().toLocaleTimeString();
+            checked.textContent = 'Checked at ' + new Date().toLocaleTimeString();
           } catch (error) {
             detail.textContent = ' ' + (error.message === 'Sign in again to check this deployment.' ? error.message : 'Status unavailable. Try checking again.');
             checked.textContent = '';
@@ -84,7 +155,7 @@ async function historyList() {
         }
         check.onclick = () => update(true);
         refresh.push(update);
-        item.append(' ', check, detail, checked);
+        panel.append(check, checked);
       }
       list.append(item);
     }
@@ -104,16 +175,16 @@ byId('submission').onsubmit = async event => {
   if (zipped && (!body || !/\.zip$/i.test(body.name) || !body.size)) { byId('status').textContent = 'Choose a non-empty project ZIP. PDF files cannot be deployed.'; return; }
   if (!zipped && !/^https:\/\/github\.com\/[\w-][\w.-]*\/[\w-][\w.-]*\/?$/.test(body)) { byId('status').textContent = 'Enter the GitHub repository URL, such as https://github.com/team/project.'; return; }
   if (zipped && body.size > 16*1024*1024) { byId('status').textContent = 'Choose a ZIP up to 16 MiB.'; return; }
-  const button = event.target.querySelector('button');
+  const button = byId('deploy');
   button.disabled = true; byId('status').textContent = 'Submitting project…';
   try {
     const response = await fetch(endpoint,{method:'POST',body,headers:{
       'Content-Type':zipped?'application/zip':'text/plain','X-Innovation':'submit','X-Request-ID':requestId,
-      'X-Project':byId('title').value,'X-Branch':zipped?'':byId('branch').value,'X-Port':byId('port').value,'X-Build':byId('build').value
+      'X-Project':byId('title').value,'X-Branch':zipped?'':byId('branch').value,'X-Port':byId('port').value,'X-Build':byId('build').value,
+      'X-Archive-Name':zipped?encodeURIComponent(body.name):'', 'X-Previous-Submission':previousSubmission
     }});
     byId('status').textContent = (await response.json()).message;
-    if (response.ok) event.target.reset();
-    if (response.ok) byId('source').onchange();
+    if (response.ok) resetForm();
   } catch { byId('status').textContent = 'Could not confirm the submission. Check its history before trying again.'; }
   finally { button.disabled=false; await historyList(); }
 };
