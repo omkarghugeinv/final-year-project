@@ -19,6 +19,8 @@
 const byId = id => document.getElementById(id);
 const endpoint = '/innovation/api/submissions';
 let requestId = crypto.randomUUID();
+let historyVersion = 0;
+let historyTimer;
 byId('submission').oninput = () => { requestId = crypto.randomUUID(); };
 byId('source').onchange = () => {
   const zipped = byId('source').value === 'zip';
@@ -27,14 +29,16 @@ byId('source').onchange = () => {
   byId('archive').disabled = !zipped; byId('archive').required = zipped;
 };
 byId('build').onchange = () => { byId('port').value = byId('build').value === 'static' ? 80 : 3000; };
-async function historyList(watchLatest = false) {
+async function historyList() {
+  const version = ++historyVersion;
+  clearTimeout(historyTimer);
   const area = byId('history');
   try {
     const response = await fetch(endpoint);
     if (!response.ok) throw Error();
     const {jobs} = await response.json();
+    if (version !== historyVersion) return;
     const list = document.createElement('ul');
-    let first = true;
     const refresh = [];
     for (const [name,state,resource] of jobs) {
       const item = document.createElement('li');
@@ -43,18 +47,23 @@ async function historyList(watchLatest = false) {
         const check = document.createElement('button');
         check.textContent = 'Check deployment';
         const detail = document.createElement('span');
-        const follow = first && watchLatest;
-        let attempts = 0;
-        async function update() {
+        const checked = document.createElement('small');
+        let timer;
+        async function update(manual = false) {
           if (!item.isConnected || check.disabled) return;
-          let ready = false;
+          clearTimeout(timer);
+          let delay = 8000;
           check.disabled = true;
+          check.textContent = 'Checking…';
+          if (manual) checked.textContent = '';
           try {
-            const res = await fetch(endpoint + '/' + encodeURIComponent(resource));
+            const res = await fetch(endpoint + '/' + encodeURIComponent(resource), {signal: AbortSignal.timeout(22000)});
+            if (res.redirected || res.status === 401) throw Error('Sign in again to check this deployment.');
             const app = await res.json();
+            if (!res.ok) throw Error(app.message || 'Deployment status is unavailable.');
             detail.textContent = ' ' + (app.status || app.message);
+            if (['Stopped', 'Build failed', 'Cancelled', 'Paused', 'Running'].includes(app.status)) delay = 60000;
             if (res.ok && app.status === 'Running' && app.url && /^https?:\/\//i.test(app.url)) {
-              ready = true;
               const link = document.createElement('a');
               link.href = app.url;
               link.textContent = 'Open application';
@@ -62,25 +71,37 @@ async function historyList(watchLatest = false) {
               link.rel = 'noopener noreferrer';
               detail.append(' · ', link);
             }
-          } catch { detail.textContent = ' Status unavailable.'; }
-          finally { check.disabled = false; }
-          if (follow && !ready && ++attempts < 90 && item.isConnected) setTimeout(update, 8000);
+            if (manual) checked.textContent = 'Checked at ' + new Date().toLocaleTimeString();
+          } catch (error) {
+            detail.textContent = ' ' + (error.message === 'Sign in again to check this deployment.' ? error.message : 'Status unavailable. Try checking again.');
+            checked.textContent = '';
+          } finally {
+            check.disabled = false;
+            check.textContent = 'Check deployment';
+          }
+          if (item.isConnected) timer = setTimeout(update, delay);
         }
-        check.onclick = update;
+        check.onclick = () => update(true);
         refresh.push(update);
-        item.append(' ', check, detail);
+        item.append(' ', check, detail, checked);
       }
-      first = false;
       list.append(item);
     }
     area.replaceChildren(jobs.length ? list : 'Your submitted projects will appear here.');
+    if (jobs.some(([,state,resource]) => !resource && state === 'Submitting')) historyTimer = setTimeout(historyList, 8000);
     for (const update of refresh) await update();
-  } catch { area.textContent = 'Submission history is unavailable. Check your workspace session.'; }
+  } catch {
+    if (version !== historyVersion) return;
+    area.textContent = 'Submission history is unavailable. Check your workspace session.';
+    historyTimer = setTimeout(historyList, 15000);
+  }
 }
 byId('submission').onsubmit = async event => {
   event.preventDefault();
   const zipped = byId('source').value === 'zip';
   const body = zipped ? byId('archive').files[0] : byId('repository').value.trim();
+  if (zipped && (!body || !/\.zip$/i.test(body.name) || !body.size)) { byId('status').textContent = 'Choose a non-empty project ZIP. PDF files cannot be deployed.'; return; }
+  if (!zipped && !/^https:\/\/github\.com\/[\w-][\w.-]*\/[\w-][\w.-]*\/?$/.test(body)) { byId('status').textContent = 'Enter the GitHub repository URL, such as https://github.com/team/project.'; return; }
   if (zipped && body.size > 16*1024*1024) { byId('status').textContent = 'Choose a ZIP up to 16 MiB.'; return; }
   const button = event.target.querySelector('button');
   button.disabled = true; byId('status').textContent = 'Submitting project…';
@@ -93,7 +114,7 @@ byId('submission').onsubmit = async event => {
     if (response.ok) event.target.reset();
     if (response.ok) byId('source').onchange();
   } catch { byId('status').textContent = 'Could not confirm the submission. Check its history before trying again.'; }
-  finally { button.disabled=false; await historyList(true); }
+  finally { button.disabled=false; await historyList(); }
 };
-historyList(true);
+historyList();
 </script></html>

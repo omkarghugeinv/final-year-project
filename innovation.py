@@ -128,6 +128,25 @@ def deployment_status(value):
     return {"exited": "Stopped", "restarting": "Restarting", "paused": "Paused"}.get(phase, "Pending")
 
 
+def application_status(base, resource, headers):
+    def read(path):
+        with urlopen(Request(base + path, headers=headers), timeout=8) as response:
+            return json.load(response)
+
+    app = read("/applications/" + resource)
+    status = deployment_status(app.get("status"))
+    if status in ("Pending", "Stopped"):
+        history = read("/deployments/applications/" + resource + "?take=1")
+        deployments = history["deployments"]
+        if deployments:
+            phase = deployments[0]["status"]
+            status = {"queued": "Queued", "in_progress": "Building", "failed": "Build failed",
+                      "cancelled": "Cancelled", "cancelled-by-user": "Cancelled"}.get(phase, status)
+        else:
+            status = "Waiting for deployment"
+    return {"status": status, "url": public_url(app)}
+
+
 def submit(env, student):
     if env.get("HTTP_ORIGIN") != setting("APP_ORIGIN") or env.get("HTTP_X_INNOVATION") != "submit":
         return 403, {"message":"Submit from the workspace form."}
@@ -227,7 +246,7 @@ def deployed_apps():
             for resource, _ in jobs:
                 app = resources.get(resource, {})
                 url = public_url(app)
-                if url and (app.get("status") or "").split(":")[0] == "running":
+                if url and deployment_status(app.get("status")) == "Running":
                     db.execute("INSERT OR REPLACE INTO published VALUES (?, ?)", (resource, url))
                 else:
                     db.execute("DELETE FROM published WHERE resource=?", (resource,))
@@ -258,14 +277,11 @@ def application(env, start):
             if not owned:
                 code, result = 404, {"message":"Submission not found."}
             else:
-                url = setting("COOLIFY_API_URL").rstrip("/") + "/applications/" + owned[0]
-                req = Request(url, headers={"Authorization":"Bearer " + setting("COOLIFY_TOKEN")})
+                base = setting("COOLIFY_API_URL").rstrip("/")
                 try:
-                    with urlopen(req, timeout=8) as response:
-                        app = json.load(response)
-                    link = public_url(app)
-                    code, result = 200, {"status": deployment_status(app.get("status")), "url":link}
-                except (OSError, ValueError):
+                    result = application_status(base, owned[0], {"Authorization": "Bearer " + setting("COOLIFY_TOKEN")})
+                    code = 200
+                except (OSError, ValueError, KeyError, TypeError):
                     code, result = 502, {"message":"Deployment status is currently unavailable."}
         elif env["PATH_INFO"] != "/innovation/api/submissions":
             code, result = 404, {}
