@@ -15,6 +15,7 @@ dt{color:#565569}dd{margin:0;overflow-wrap:anywhere}
 <main><h1>Innovation</h1><p>Submit your project to build and host it on the workspace server.</p>
 <form id="submission">
 <label for="title">Project name</label><input id="title" maxlength="60" required pattern="[A-Za-z0-9][A-Za-z0-9 _\-]{0,59}">
+<small id="address" aria-live="polite"></small>
 <label for="source">Project source</label><select id="source"><option value="github">Public GitHub repository</option><option value="zip">ZIP archive</option></select>
 <div id="gitFields"><label for="repository">GitHub URL</label><input type="url" id="repository" placeholder="https://github.com/team/project" required></div>
 <div id="zipFields" hidden><label for="archive">Project ZIP</label><input type="file" id="archive" accept=".zip" disabled><small>Up to 16 MiB. Upload source files only. The workspace stores them in a private department GitHub repository.</small></div>
@@ -31,10 +32,28 @@ let requestId = crypto.randomUUID();
 let historyVersion = 0;
 let historyTimer;
 let previousSubmission = '';
+let previewTimer;
+function previewAddress() {
+  clearTimeout(previewTimer);
+  const label = byId('title').value.trim();
+  if (previousSubmission) return;
+  byId('address').textContent = '';
+  if (!label) return;
+  previewTimer = setTimeout(async () => {
+    try {
+      const response = await fetch('/innovation/api/address?name=' + encodeURIComponent(label));
+      if (!response.ok) return;
+      const {url} = await response.json();
+      if (!previousSubmission && byId('title').value.trim() === label) byId('address').textContent = url;
+    } catch { /* The submission still reserves the final address on the server. */ }
+  }, 200);
+}
+byId('title').oninput = previewAddress;
 const builds = {nixpacks:'Automatic build', static:'Static website', dockerfile:'Project Dockerfile'};
 function resetForm() {
   byId('submission').reset();
   previousSubmission = '';
+  previewAddress();
   byId('deploy').textContent = 'Deploy';
   byId('cancelEdit').hidden = true;
   byId('settings').open = false;
@@ -48,6 +67,7 @@ byId('submission').addEventListener('invalid', event => {
 function editVersion(name, config) {
   resetForm();
   previousSubmission = config.id;
+  byId('address').textContent = config.url || '';
   byId('title').value = name;
   byId('source').value = config.source;
   byId('source').onchange();
@@ -96,7 +116,7 @@ async function historyList() {
         const fields = [
           ['Submitted',new Date(config.submitted).toLocaleString()],
           ['Source',config.source === 'zip' ? config.filename || 'ZIP archive' : config.repository],
-          ['Branch',config.branch], ['Build method',builds[config.build]], ['Requested port',config.port],
+          ['Address',config.url], ['Branch',config.branch], ['Build method',builds[config.build]], ['Requested port',config.port],
           ['Publish directory',config.publish_directory],
           ['Serving port',String(config.port) !== config.effective_port && config.effective_port],
           ['Detected build',config.effective_build !== config.build && builds[config.effective_build]]

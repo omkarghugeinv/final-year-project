@@ -13,15 +13,40 @@ import ssl
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
-from urllib.parse import unquote
+from urllib.parse import unquote, parse_qs
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 MAX_UPLOAD = 16 * 1024 * 1024
 REPO = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+RESERVED = set(("www workspace login coolify api admin auth sso oauth keycloak accounts mail smtp imap pop "
+                "webmail autodiscover autoconfig ns ns1 ns2 dns ftp ssh vpn status support staging dev "
+                "analytics certificates certificate pipeline innovation apps dashboard proxy localhost").split())
+
+
+def next_slug(db, label):
+    stem = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")[:60].rstrip("-") or "project"
+    if stem.startswith(("innovation-", "xn--")):
+        stem = "app-" + stem
+    suffix = ""
+    number = 1
+    while True:
+        candidate = stem[:63-len(suffix)].rstrip("-") + suffix
+        if candidate not in RESERVED and not db.execute("SELECT 1 FROM addresses WHERE slug=?", (candidate,)).fetchone():
+            return candidate
+        number += 1
+        suffix = "-" + str(number)
+
+
+def provider(base, path, token, data=None, method=None):
+    req = Request(base + path, data=json.dumps(data).encode() if data is not None else None,
+                  headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}, method=method)
+    with urlopen(req, timeout=25) as response:
+        return json.load(response)
 
 
 def setting(key):
@@ -113,6 +138,8 @@ def stage_archive(data, submission, detect):
 
 
 def submission_message(state):
+    if state == "Another build is in progress":
+        return "A version is already building. Wait for it to finish before redeploying."
     if state in ("accepted", "Accepted by Coolify"):
         return "Accepted by server"
     if state == "Submitting":
@@ -174,7 +201,7 @@ def verify_initial_certificate(host):
 
 
 def initial_https_ready(url):
-    match = re.fullmatch(r"https://(innovation-[a-z0-9-]+\.xplain\.in)/?", url)
+    match = re.fullmatch(r"https://([a-z0-9-]+\.xplain\.in)/?", url)
     if not match:
         return True
     try:
@@ -226,6 +253,7 @@ def submit(env, student):
                    branch="" if archive else branch, filename=filename if archive else "",
                    build=pack, port=port, submitted=datetime.now(timezone.utc).isoformat())
     with database() as db:
+        db.execute("BEGIN IMMEDIATE")
         project = ident
         if parent:
             previous = db.execute("SELECT d.project FROM details d JOIN jobs j ON j.id=d.id "
@@ -233,10 +261,21 @@ def submit(env, student):
             if not previous:
                 return 404, {"message":"Previous submission not found."}
             project = previous[0]
+        address = db.execute("SELECT slug, resource, busy FROM addresses WHERE project=?", (project,)).fetchone()
+        if address and address[2] > time.time():
+            return 409, {"message":"A deployment request for this project is already being submitted."}
+        named = bool(address or not parent)
+        existing = address[1] if address else ""
+        slug = address[0] if address else next_slug(db, label)
+        if named:
+            details["url"] = "https://" + slug + ".xplain.in"
         cursor = db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,?)",
                             (ident, student, label, "Submitting", ""))
         if not cursor.rowcount:
             return 409, {"message":"This request is already recorded. Check your submissions."}
+        if named:
+            db.execute("INSERT INTO addresses(project,slug,busy) VALUES (?,?,?) "
+                       "ON CONFLICT(project) DO UPDATE SET busy=excluded.busy", (project,slug,int(time.time())+240))
         db.execute("INSERT INTO details VALUES (?,?,?)", (ident, project, json.dumps(details)))
     try:
         if archive:
@@ -247,14 +286,32 @@ def submit(env, student):
             payload.update(public_settings(repo, branch))
         details.update(effective_build=payload["build_pack"], effective_port=payload["ports_exposes"],
                        publish_directory=payload.get("publish_directory", ""))
-        req = Request(base+"/applications/"+endpoint, data=json.dumps(payload).encode(),
-                      headers={"Authorization":"Bearer "+token, "Content-Type":"application/json"})
-        with urlopen(req, timeout=45) as resp:
-            resource = json.load(resp)["uuid"]
+        if named:
+            payload.update(domains=details["url"], instant_deploy=False, health_check_enabled=True,
+                           health_check_path="/", health_check_port=payload["ports_exposes"])
+        if existing:
+            latest = provider(base, "/deployments/applications/"+existing+"?take=1", token)["deployments"]
+            if latest and latest[0]["status"] in ("queued","in_progress"):
+                raise BlockingIOError("Deployment in progress")
+            for key in ("project_uuid","server_uuid","environment_name"):
+                payload.pop(key)
+            payload.setdefault("is_static",False)
+            payload.setdefault("publish_directory","/")
+            provider(base,"/applications/"+existing,token,payload,"PATCH")
+            resource = existing
+        else:
+            resource = provider(base,"/applications/"+endpoint,token,payload)["uuid"]
+        if named:
+            with database() as db:
+                db.execute("UPDATE addresses SET resource=? WHERE project=?", (resource,project))
+            deployment = provider(base,"/deploy?uuid="+resource,token,{"uuid":resource},"POST")["deployments"][0]
+            details["deployment"] = deployment["deployment_uuid"]
         state = "accepted"
-    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, zipfile.BadZipFile) as exc:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, IndexError, zipfile.BadZipFile) as exc:
         resource = ""
-        if isinstance(exc, HTTPError):
+        if isinstance(exc, BlockingIOError):
+            state = "Another build is in progress"
+        elif isinstance(exc, HTTPError):
             state = "Server rejected request (HTTP %s)" % exc.code
         elif isinstance(exc, (URLError, TimeoutError, KeyError)):
             state = "unconfirmed"
@@ -263,6 +320,8 @@ def submit(env, student):
         else:
             state = "Submission failed; check source and server configuration"
     with database() as db:
+        if named:
+            db.execute("UPDATE addresses SET busy=0 WHERE project=?", (project,))
         db.execute("UPDATE details SET config=? WHERE id=?", (json.dumps(details), ident))
         db.execute("UPDATE jobs SET state=?, resource=? WHERE id=?", (state,resource,ident))
     return (202 if resource else 422), {"message": submission_message(state)}
@@ -273,6 +332,8 @@ def database():
     db = sqlite3.connect(os.environ.get("INNOVATION_DB","/data/jobs.db"), timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, student TEXT, label TEXT, state TEXT, resource TEXT)")
     db.execute("CREATE TABLE IF NOT EXISTS details (id TEXT PRIMARY KEY, project TEXT NOT NULL, config TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS addresses (project TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, "
+               "resource TEXT NOT NULL DEFAULT '', busy INTEGER NOT NULL DEFAULT 0)")
     try:
         with db:
             yield db
@@ -330,19 +391,31 @@ def application(env, start):
     try:
         if not student:
             code, result = 401, {"message":"Sign in through the workspace."}
+        elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"] == "/innovation/api/address":
+            label = parse_qs(env.get("QUERY_STRING","")).get("name",[""])[0][:60]
+            with database() as db:
+                code, result = 200, {"url":"https://"+next_slug(db,label)+".xplain.in"}
         elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"] == "/innovation/api/apps":
             code, result = deployed_apps()
         elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"].startswith("/innovation/api/submissions/"):
             submission_id = env["PATH_INFO"].rsplit("/", 1)[-1]
             with database() as db:
-                owned = db.execute("SELECT resource FROM jobs WHERE student=? AND id=? AND resource<>''",
+                owned = db.execute("SELECT resource,d.config FROM jobs j LEFT JOIN details d ON d.id=j.id "
+                                   "WHERE student=? AND j.id=? AND resource<>''",
                                    (student, submission_id)).fetchone()
             if not owned:
                 code, result = 404, {"message":"Submission not found."}
             else:
                 base = setting("COOLIFY_API_URL").rstrip("/")
                 try:
-                    result = application_status(base, owned[0], {"Authorization": "Bearer " + setting("COOLIFY_TOKEN")})
+                    token = setting("COOLIFY_TOKEN")
+                    config = json.loads(owned[1] or "{}")
+                    phase = None
+                    if config.get("deployment"):
+                        job = provider(base,"/deployments/"+config["deployment"],token)
+                        phase = {"queued":"Queued","in_progress":"Building","failed":"Build failed",
+                                 "cancelled-by-user":"Cancelled","cancelled":"Cancelled"}.get(job["status"])
+                    result = {"status":phase,"url":""} if phase else application_status(base, owned[0], {"Authorization": "Bearer " + token})
                     code = 200
                 except (OSError, ValueError, KeyError, TypeError):
                     code, result = 502, {"message":"Deployment status is currently unavailable."}
