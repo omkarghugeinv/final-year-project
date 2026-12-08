@@ -1,5 +1,6 @@
 """Innovation submissions. Only reachable through the authenticated workspace proxy."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import base64
 import io
 import json
@@ -139,9 +140,18 @@ def application_status(base, resource, headers):
         history = read("/deployments/applications/" + resource + "?take=1")
         deployments = history["deployments"]
         if deployments:
-            phase = deployments[0]["status"]
+            latest = deployments[0]
+            phase = latest["status"]
             status = {"queued": "Queued", "in_progress": "Building", "failed": "Build failed",
                       "cancelled": "Cancelled", "cancelled-by-user": "Cancelled"}.get(phase, status)
+            if phase == "finished" and latest.get("updated_at"):
+                try:
+                    finished = datetime.fromisoformat(latest["updated_at"].replace("Z", "+00:00"))
+                    age = (datetime.now(timezone.utc) - finished).total_seconds()
+                    if 0 <= age < 90:
+                        status = "Build finished. Checking startup"
+                except (ValueError, TypeError):
+                    pass
         else:
             status = "Waiting for deployment"
     return {"status": status, "url": public_url(app)}

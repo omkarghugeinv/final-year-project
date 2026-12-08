@@ -62,6 +62,7 @@ async function historyList() {
             const app = await res.json();
             if (!res.ok) throw Error(app.message || 'Deployment status is unavailable.');
             detail.textContent = ' ' + (app.status || app.message);
+            if (app.status === 'Build failed') detail.textContent += '. Check the build settings and source. For a private repository, submit a project ZIP.';
             if (['Stopped', 'Build failed', 'Cancelled', 'Paused', 'Running'].includes(app.status)) delay = 60000;
             if (res.ok && app.status === 'Running' && app.url && /^https?:\/\//i.test(app.url)) {
               const link = document.createElement('a');
