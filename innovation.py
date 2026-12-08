@@ -1,12 +1,15 @@
 """Innovation submissions. Only reachable through the authenticated workspace proxy."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 import base64
 import io
 import json
 import os
 import re
 import sqlite3
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -154,7 +157,29 @@ def application_status(base, resource, headers):
                     pass
         else:
             status = "Waiting for deployment"
-    return {"status": status, "url": public_url(app)}
+    link = public_url(app)
+    if status == "Running" and link and not initial_https_ready(link):
+        return {"status": "Preparing HTTPS", "url": ""}
+    return {"status": status, "url": link}
+
+
+@lru_cache(maxsize=1024)
+def verify_initial_certificate(host):
+    # Cache successful first handshakes. Exceptions leave the hostname eligible for retry.
+    context = ssl.create_default_context()
+    with socket.create_connection((host, 443), timeout=2) as connection:
+        with context.wrap_socket(connection, server_hostname=host):
+            return True
+
+
+def initial_https_ready(url):
+    match = re.fullmatch(r"https://(innovation-[a-z0-9-]+\.xplain\.in)/?", url)
+    if not match:
+        return True
+    try:
+        return verify_initial_certificate(match[1])
+    except OSError:
+        return False
 
 
 def submit(env, student):
@@ -251,12 +276,18 @@ def deployed_apps():
             resources = {app["uuid"]: app for app in json.load(response)}
     except (OSError, ValueError, KeyError):
         stale = True
+    ready_urls = {}
+    if not stale:
+        for resource, _ in jobs:
+            app = resources.get(resource, {})
+            url = public_url(app)
+            if url and deployment_status(app.get("status")) == "Running" and initial_https_ready(url):
+                ready_urls[resource] = url
     with database() as db:
         if not stale:
             for resource, _ in jobs:
-                app = resources.get(resource, {})
-                url = public_url(app)
-                if url and deployment_status(app.get("status")) == "Running":
+                url = ready_urls.get(resource)
+                if url:
                     db.execute("INSERT OR REPLACE INTO published VALUES (?, ?)", (resource, url))
                 else:
                     db.execute("DELETE FROM published WHERE resource=?", (resource,))
