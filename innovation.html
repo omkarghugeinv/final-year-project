@@ -36,7 +36,30 @@ async function historyList() {
     const list = document.createElement('ul');
     for (const [name,state,resource] of jobs) {
       const item = document.createElement('li');
-      item.textContent = name + ' — ' + state + (resource ? ' · ' + resource : '');
+      item.textContent = name + ' — ' + state;
+      if (resource) {
+        const check = document.createElement('button');
+        check.textContent = 'Check deployment';
+        const detail = document.createElement('span');
+        check.onclick = async () => {
+          check.disabled = true;
+          try {
+            const res = await fetch(endpoint + '/' + encodeURIComponent(resource));
+            const app = await res.json();
+            detail.textContent = ' ' + (app.status || app.message);
+            if (res.ok && app.url && /^https?:\/\//i.test(app.url)) {
+              const link = document.createElement('a');
+              link.href = app.url;
+              link.textContent = 'Open application';
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              detail.append(' · ', link);
+            }
+          } catch { detail.textContent = ' Status unavailable.'; }
+          finally { check.disabled = false; }
+        };
+        item.append(' ', check, detail);
+      }
       list.append(item);
     }
     area.replaceChildren(jobs.length ? list : 'Your submitted projects will appear here.');
