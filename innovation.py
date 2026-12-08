@@ -26,7 +26,41 @@ def setting(key):
     return value
 
 
-def stage_archive(data, submission):
+def automatic_settings(files, package):
+    if not isinstance(package, dict):
+        return {}
+    scripts = package.get("scripts", {})
+    if not isinstance(scripts, dict) or scripts.get("start"):
+        return {}
+    if any(name in files for name in ("Dockerfile", "requirements.txt", "pyproject.toml", "go.mod", "composer.json", "Gemfile")):
+        return {}
+    if scripts.get("build") == "astro build" and not any(
+        name.startswith("@astrojs/") and name.split("/")[-1] in ("node", "vercel", "netlify", "cloudflare")
+        for section in ("dependencies", "devDependencies") for name in (package.get(section) or {})
+    ):
+        return {"is_static": True, "publish_directory": "/dist", "ports_exposes": "80"}
+    if "index.html" in files and (not scripts.get("build") or package.get("name") == "staticrypt"):
+        return {"build_pack": "static", "ports_exposes": "80"}
+    return {}
+
+
+def public_settings(repo, branch):
+    from urllib.parse import quote
+    base = "https://api.github.com/repos/" + repo.removeprefix("https://github.com/") + "/contents"
+    ref = "?ref=" + quote(branch, safe="")
+    def read(path):
+        req = Request(base + path + ref, headers={"User-Agent": "Innovation-workspace"})
+        with urlopen(req, timeout=8) as response:
+            return json.load(response)
+    try:
+        files = {item["name"] for item in read("") if item["type"] == "file"}
+        package = json.loads(base64.b64decode(read("/package.json")["content"])) if "package.json" in files else {}
+        return automatic_settings(files, package)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def stage_archive(data, submission, detect):
     repo = setting("ZIP_STAGING_REPO")
     if not re.fullmatch(REPO, repo):
         raise RuntimeError("Check ZIP_STAGING_REPO.")
@@ -62,7 +96,15 @@ def stage_archive(data, submission):
         git("push", "https://github.com/" + repo + ".git", "HEAD:refs/heads/" + branch,
             extra={"GIT_CONFIG_COUNT":"1", "GIT_CONFIG_KEY_0":"http.https://github.com/.extraHeader",
                    "GIT_CONFIG_VALUE_0":"Authorization: Basic " + auth, "GIT_TERMINAL_PROMPT":"0"})
-        return repo, branch
+        settings = {}
+        if detect:
+            files = {entry.name for entry in root.iterdir() if entry.is_file()}
+            try:
+                package = json.loads((root / "package.json").read_bytes()) if "package.json" in files else {}
+                settings = automatic_settings(files, package)
+            except (ValueError, TypeError):
+                pass
+        return repo, branch, settings
 
 
 def submission_message(state):
@@ -130,8 +172,11 @@ def submit(env, student):
             return 409, {"message":"This request is already recorded. Check your submissions."}
     try:
         if archive:
-            repo, branch = stage_archive(content, ident)
+            repo, branch, settings = stage_archive(content, ident, pack == "nixpacks")
+            payload.update(settings)
             payload.update(git_repository=repo, git_branch=branch)
+        elif pack == "nixpacks":
+            payload.update(public_settings(repo, branch))
         req = Request(base+"/applications/"+endpoint, data=json.dumps(payload).encode(),
                       headers={"Authorization":"Bearer "+token, "Content-Type":"application/json"})
         with urlopen(req, timeout=45) as resp:
