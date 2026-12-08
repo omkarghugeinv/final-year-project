@@ -5,13 +5,13 @@
 *{box-sizing:border-box}body{margin:0;background:#f7f7fb;color:#24233d;font:1rem/1.55 system-ui,sans-serif}header{background:white;border-bottom:1px solid #dedde7}nav,main{max-width:55rem;margin:auto;padding:1.2rem}nav{display:flex;gap:1rem;align-items:center;flex-wrap:wrap}nav strong{margin-right:auto}a{color:inherit}h1{font-size:clamp(2.6rem,7vw,4rem);letter-spacing:-.06em;margin:1.5rem 0 0}form,article{background:white;border:1px solid #dedde7;padding:1.5rem;border-radius:16px}label{display:block;margin:.8rem 0 .35rem;font-weight:600}input,select,button{font:inherit;padding:.6rem;border:1px solid #9996af;border-radius:7px}input,select{width:100%}button{background:#353053;color:white;cursor:pointer;margin-top:1.2rem}button:disabled{opacity:.65}small{display:block;color:#565569}li{margin:.6rem 0;overflow-wrap:anywhere}output{display:block;margin-top:.75rem}main{padding-bottom:4rem}
 </style>
 <header><nav><strong>Department Workspace</strong><a href="/#apps">Applications</a><b aria-current="page">Innovation</b></nav></header>
-<main><h1>Innovation</h1><p>Submit a project for Coolify to build and host.</p>
+<main><h1>Innovation</h1><p>Submit your project to build and host it on the workspace server.</p>
 <form id="submission">
 <label for="title">Project name</label><input id="title" maxlength="60" required pattern="[A-Za-z0-9][A-Za-z0-9 _\-]{0,59}">
 <label for="source">Project source</label><select id="source"><option value="github">Public GitHub repository</option><option value="zip">ZIP archive</option></select>
 <div id="gitFields"><label for="repository">GitHub URL</label><input type="url" id="repository" placeholder="https://github.com/team/project" required><label for="branch">Branch</label><input id="branch" value="main" required></div>
 <div id="zipFields" hidden><label for="archive">Project ZIP</label><input type="file" id="archive" accept=".zip" disabled><small>Up to 16 MiB. Upload source files only. The workspace stores them in a private department GitHub repository.</small></div>
-<label for="build">Build method</label><select id="build"><option value="nixpacks">Auto-detect with Nixpacks</option><option value="dockerfile">Project Dockerfile</option><option value="static">Static website</option></select>
+<label for="build">Build method</label><select id="build"><option value="nixpacks">Automatic build</option><option value="dockerfile">Project Dockerfile</option><option value="static">Static website</option></select>
 <label for="port">Application port</label><input type="number" id="port" min="1" max="65535" value="3000" required>
 <button>Submit for deployment</button><output id="status" aria-live="polite"></output></form>
 <h2>Your submissions</h2><article id="history" aria-live="polite">Loading…</article></main>
@@ -53,7 +53,7 @@ async function historyList(watchLatest = false) {
             const res = await fetch(endpoint + '/' + encodeURIComponent(resource));
             const app = await res.json();
             detail.textContent = ' ' + (app.status || app.message);
-            if (res.ok && /^running(?:$|:(?:healthy|unknown)$)/i.test(app.status) && app.url && /^https?:\/\//i.test(app.url)) {
+            if (res.ok && app.status === 'Running' && app.url && /^https?:\/\//i.test(app.url)) {
               ready = true;
               const link = document.createElement('a');
               link.href = app.url;
