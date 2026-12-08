@@ -119,6 +119,12 @@ def submit(env, student):
         resource = ""
         if isinstance(exc, HTTPError):
             state = "Coolify returned HTTP " + str(exc.code)
+            try:
+                message = json.loads(exc.read(4096)).get("message", "")
+                if isinstance(message, str):
+                    state += ": " + message.replace(token, "[redacted]")[:300]
+            except (ValueError, AttributeError):
+                pass
         elif isinstance(exc, (URLError, TimeoutError, KeyError)):
             state = "Outcome unknown; check Coolify before resubmitting"
         elif isinstance(exc, (ValueError, zipfile.BadZipFile)):
@@ -146,6 +152,24 @@ def application(env, start):
     try:
         if not student:
             code, result = 401, {"message":"Sign in through the workspace."}
+        elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"].startswith("/innovation/api/submissions/"):
+            resource = env["PATH_INFO"].rsplit("/", 1)[-1]
+            with database() as db:
+                owned = db.execute("SELECT 1 FROM jobs WHERE student=? AND resource=? AND resource<>''",
+                                   (student, resource)).fetchone()
+            if not owned or not re.fullmatch(r"[a-zA-Z0-9-]+", resource):
+                code, result = 404, {"message":"Submission not found."}
+            else:
+                url = setting("COOLIFY_API_URL").rstrip("/") + "/applications/" + resource
+                req = Request(url, headers={"Authorization":"Bearer " + setting("COOLIFY_TOKEN")})
+                try:
+                    with urlopen(req, timeout=8) as response:
+                        app = json.load(response)
+                    domains = (app.get("fqdn") or "").split(",")
+                    link = next((d.strip() for d in domains if re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?/?", d.strip())), "")
+                    code, result = 200, {"status": app.get("status") or "Pending", "url":link}
+                except (OSError, ValueError):
+                    code, result = 502, {"message":"Deployment status is currently unavailable."}
         elif env["PATH_INFO"] != "/innovation/api/submissions":
             code, result = 404, {}
         elif env["REQUEST_METHOD"] == "GET":
