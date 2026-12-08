@@ -148,11 +148,48 @@ def database():
         db.close()
 
 
+def deployed_apps():
+    with database() as db:
+        db.execute("CREATE TABLE IF NOT EXISTS published (resource TEXT PRIMARY KEY, url TEXT NOT NULL)")
+        jobs = db.execute("SELECT resource, label FROM jobs WHERE resource <> '' ORDER BY rowid DESC").fetchall()
+        if not jobs:
+            return 200, {"apps": []}
+    req = Request(setting("COOLIFY_API_URL").rstrip("/") + "/applications",
+                  headers={"Authorization": "Bearer " + setting("COOLIFY_TOKEN")})
+    stale = False
+    try:
+        with urlopen(req, timeout=8) as response:
+            resources = {app["uuid"]: app for app in json.load(response)}
+    except (OSError, ValueError, KeyError):
+        stale = True
+    with database() as db:
+        if not stale:
+            for resource, _ in jobs:
+                app = resources.get(resource, {})
+                url = public_url(app)
+                if url and (app.get("status") or "").split(":")[0] == "running":
+                    db.execute("INSERT OR REPLACE INTO published VALUES (?, ?)", (resource, url))
+                else:
+                    db.execute("DELETE FROM published WHERE resource=?", (resource,))
+        urls = dict(db.execute("SELECT resource, url FROM published"))
+    return 200, {"apps": [{"name": name, "url": urls[key]} for key, name in jobs if key in urls],
+                 "stale": stale}
+
+
+def public_url(app):
+    for domain in (app.get("fqdn") or "").split(","):
+        if re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?/?", domain.strip()):
+            return domain.strip()
+    return ""
+
+
 def application(env, start):
     student = env.get("HTTP_X_FORWARDED_EMAIL")
     try:
         if not student:
             code, result = 401, {"message":"Sign in through the workspace."}
+        elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"] == "/innovation/api/apps":
+            code, result = deployed_apps()
         elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"].startswith("/innovation/api/submissions/"):
             resource = env["PATH_INFO"].rsplit("/", 1)[-1]
             with database() as db:
@@ -166,8 +203,7 @@ def application(env, start):
                 try:
                     with urlopen(req, timeout=8) as response:
                         app = json.load(response)
-                    domains = (app.get("fqdn") or "").split(",")
-                    link = next((d.strip() for d in domains if re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?/?", d.strip())), "")
+                    link = public_url(app)
                     code, result = 200, {"status": app.get("status") or "Pending", "url":link}
                 except (OSError, ValueError):
                     code, result = 502, {"message":"Deployment status is currently unavailable."}
