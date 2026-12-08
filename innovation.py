@@ -65,6 +65,27 @@ def stage_archive(data, submission):
         return repo, branch
 
 
+def submission_message(state):
+    if state in ("accepted", "Accepted by Coolify"):
+        return "Accepted by server"
+    if state == "Submitting":
+        return "Submitting"
+    if state == "Invalid source archive":
+        return "Check the ZIP file and try again."
+    if state == "unconfirmed" or state.startswith("Outcome unknown"):
+        return "Deployment could not be confirmed. Check your submissions before trying again."
+    return "Deployment request failed. Contact the workspace administrator if this continues."
+
+
+def deployment_status(value):
+    phase, _, health = (value or "").partition(":")
+    if phase == "running":
+        if health == "unhealthy":
+            return "Unhealthy"
+        return "Starting" if health == "starting" else "Running"
+    return {"exited": "Stopped", "restarting": "Restarting", "paused": "Paused"}.get(phase, "Pending")
+
+
 def submit(env, student):
     if env.get("HTTP_ORIGIN") != setting("APP_ORIGIN") or env.get("HTTP_X_INNOVATION") != "submit":
         return 403, {"message":"Submit from the workspace form."}
@@ -115,26 +136,20 @@ def submit(env, student):
                       headers={"Authorization":"Bearer "+token, "Content-Type":"application/json"})
         with urlopen(req, timeout=45) as resp:
             resource = json.load(resp)["uuid"]
-        state = "Accepted by Coolify"
+        state = "accepted"
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError, KeyError, zipfile.BadZipFile) as exc:
         resource = ""
         if isinstance(exc, HTTPError):
-            state = "Coolify returned HTTP " + str(exc.code)
-            try:
-                message = json.loads(exc.read(4096)).get("message", "")
-                if isinstance(message, str):
-                    state += ": " + message.replace(token, "[redacted]")[:300]
-            except (ValueError, AttributeError):
-                pass
+            state = "Server rejected request (HTTP %s)" % exc.code
         elif isinstance(exc, (URLError, TimeoutError, KeyError)):
-            state = "Outcome unknown; check Coolify before resubmitting"
+            state = "unconfirmed"
         elif isinstance(exc, (ValueError, zipfile.BadZipFile)):
             state = "Invalid source archive"
         else:
             state = "Submission failed; check source and server configuration"
     with database() as db:
         db.execute("UPDATE jobs SET state=?, resource=? WHERE id=?", (state,resource,ident))
-    return (202 if resource else 422), {"message": state}
+    return (202 if resource else 422), {"message": submission_message(state)}
 
 
 @contextmanager
@@ -191,28 +206,28 @@ def application(env, start):
         elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"] == "/innovation/api/apps":
             code, result = deployed_apps()
         elif env["REQUEST_METHOD"] == "GET" and env["PATH_INFO"].startswith("/innovation/api/submissions/"):
-            resource = env["PATH_INFO"].rsplit("/", 1)[-1]
+            submission_id = env["PATH_INFO"].rsplit("/", 1)[-1]
             with database() as db:
-                owned = db.execute("SELECT 1 FROM jobs WHERE student=? AND resource=? AND resource<>''",
-                                   (student, resource)).fetchone()
-            if not owned or not re.fullmatch(r"[a-zA-Z0-9-]+", resource):
+                owned = db.execute("SELECT resource FROM jobs WHERE student=? AND id=? AND resource<>''",
+                                   (student, submission_id)).fetchone()
+            if not owned:
                 code, result = 404, {"message":"Submission not found."}
             else:
-                url = setting("COOLIFY_API_URL").rstrip("/") + "/applications/" + resource
+                url = setting("COOLIFY_API_URL").rstrip("/") + "/applications/" + owned[0]
                 req = Request(url, headers={"Authorization":"Bearer " + setting("COOLIFY_TOKEN")})
                 try:
                     with urlopen(req, timeout=8) as response:
                         app = json.load(response)
                     link = public_url(app)
-                    code, result = 200, {"status": app.get("status") or "Pending", "url":link}
+                    code, result = 200, {"status": deployment_status(app.get("status")), "url":link}
                 except (OSError, ValueError):
                     code, result = 502, {"message":"Deployment status is currently unavailable."}
         elif env["PATH_INFO"] != "/innovation/api/submissions":
             code, result = 404, {}
         elif env["REQUEST_METHOD"] == "GET":
             with database() as db:
-                rows = db.execute("SELECT label,state,resource FROM jobs WHERE student=? ORDER BY rowid DESC LIMIT 50",(student,)).fetchall()
-            code, result = 200, {"jobs":rows}
+                rows = db.execute("SELECT label,state,CASE WHEN resource<>'' THEN id ELSE '' END FROM jobs WHERE student=? ORDER BY rowid DESC LIMIT 50",(student,)).fetchall()
+            code, result = 200, {"jobs":[(name, submission_message(state), ident) for name, state, ident in rows]}
         elif env["REQUEST_METHOD"] == "POST":
             if student.strip().casefold() != "support@xplain.in":
                 code, result = 403, {"message":"Deployment is restricted to the demo account."}
@@ -222,8 +237,8 @@ def application(env, start):
             code, result = 405, {}
     except ValueError:
         code, result = 400, {"message":"Check the project details and source."}
-    except RuntimeError as exc:
-        code, result = 503, {"message":str(exc)}
+    except RuntimeError:
+        code, result = 503, {"message":"Deployment service is unavailable. Contact the workspace administrator."}
     from http import HTTPStatus
     start(str(code)+" "+HTTPStatus(code).phrase,[("Content-Type","application/json"),("Cache-Control","no-store")])
     return [json.dumps(result).encode()]
