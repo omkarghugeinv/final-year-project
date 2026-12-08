@@ -177,7 +177,10 @@ def application(env, start):
                 rows = db.execute("SELECT label,state,resource FROM jobs WHERE student=? ORDER BY rowid DESC LIMIT 50",(student,)).fetchall()
             code, result = 200, {"jobs":rows}
         elif env["REQUEST_METHOD"] == "POST":
-            code, result = submit(env, student)
+            if student.strip().casefold() != "support@xplain.in":
+                code, result = 403, {"message":"Deployment is restricted to the demo account."}
+            else:
+                code, result = submit(env, student)
         else:
             code, result = 405, {}
     except ValueError:
