@@ -84,6 +84,7 @@ def submit(env, student):
     payload = dict(project_uuid=setting("COOLIFY_PROJECT_UUID"), server_uuid=setting("COOLIFY_SERVER_UUID"),
                    environment_name=setting("COOLIFY_ENVIRONMENT"), name=label+"-"+ident[:8],
                    ports_exposes=str(port), build_pack=pack, instant_deploy=True,
+                   domains=f"https://innovation-{ident}.xplain.in",
                    is_auto_deploy_enabled=False, limits_memory="512m", limits_cpus="0.5")
     content = env["wsgi.input"].read(length)
     archive = env.get("CONTENT_TYPE") == "application/zip"
