@@ -2,6 +2,10 @@ services:
   gateway:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6
     restart: unless-stopped
+    command:
+      - --cookie-csrf-per-request=true
+      - --cookie-csrf-per-request-limit=5
+      - --api-route=^/(innovation|users)/api/
     environment:
       OAUTH2_PROXY_PROVIDER: keycloak-oidc
       OAUTH2_PROXY_OIDC_ISSUER_URL: ${LOGIN_ORIGIN:?}/realms/department
