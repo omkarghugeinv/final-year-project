@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Users · Department Workspace</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f7fb;color:#24233d;font:16px/1.5 "DM Sans",system-ui,sans-serif}
+header{background:white;border-bottom:1px solid #dedde7}
+header div,main{width:min(660px,92%);margin:auto}
+header div{display:flex;align-items:center;justify-content:space-between;padding:20px 0}
+a{color:inherit;font-weight:600;text-decoration:none}
+main{padding:5vh 0}h1{letter-spacing:-.05em;font-size:38px;margin:0 0 22px}
+section{background:white;border:1px solid #dedde7;border-radius:18px;padding:clamp(16px,4vw,32px)}
+nav{display:flex;gap:20px;border-bottom:1px solid #dedde7;margin-bottom:24px}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;font-weight:600;background:#24233d;color:white;border:none;border-radius:10px;padding:12px 18px}
+nav button{background:none;color:#606078;border-radius:0;padding:0 0 12px;border-bottom:3px solid transparent}
+nav button[aria-pressed=true]{border-color:#6557e1;color:#24233d}
+label{display:block;font-size:14px;font-weight:600;margin-bottom:16px}
+input:not([type=checkbox]),select{width:100%;display:block;border:1px solid #c9c9da;background:white;padding:11px 12px;border-radius:9px;margin-top:6px;font-size:16px;font-weight:400}
+input[type=checkbox]{accent-color:#5144b9;width:16px;height:16px;vertical-align:middle}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+p,small{color:#565569;font-size:14px}button:disabled{opacity:.55;cursor:default}
+#report{overflow:auto;max-height:340px;margin:16px 0}
+table{border-collapse:collapse;width:100%;font-size:14px;text-align:left}
+td,th{padding:8px;border-bottom:1px solid #dedde7;overflow-wrap:anywhere}
+.error{color:#ac3030}code{user-select:all;overflow-wrap:anywhere}
+#download{background:#e8e6ff;color:#302665}
+[hidden],:empty:is(#report,#message,#result){display:none}
+@media(max-width:480px){.grid{grid-template-columns:1fr;gap:0}header{font-size:14px}}
+</style>
+<header><div><a href="/">Department Workspace</a><a href="/">← Home</a></div></header>
+<main>
+<h1>Users</h1>
+<section>
+<nav aria-label="Account creation">
+<button id="single" aria-pressed="true">Create account</button>
+<button id="bulk" aria-pressed="false">Import students</button>
+</nav>
+<form id="form">
+<div id="individual">
+<div class="grid">
+<label>First name<input name="firstName" required maxlength="100" autocomplete="off"></label>
+<label>Last name<input name="lastName" required maxlength="100" autocomplete="off"></label>
+</div>
+<label>Email<input name="email" type="email" required autocomplete="off"></label>
+<label>Role<select name="role"><option value="student">Student</option><option value="teacher">Teacher</option></select></label>
+</div>
+<div id="importer" hidden>
+<label>Excel file<input type="file" id="file" accept=".xlsx"></label>
+<p>Use the first sheet with <b>First Name</b>, <b>Last Name</b>, <b>Email</b> in row 1. Up to 500 students, 2 MB. Existing accounts are skipped.</p>
+</div>
+<div id="report"></div>
+<label><input id="verified" type="checkbox" required> I verified that each email belongs to the named person.</label>
+<button id="submit">Create account</button>
+</form>
+<p id="message" role="status"></p>
+<div id="result"></div>
+<button id="download" hidden>Download temporary logins</button>
+<p id="note" hidden>Share each temporary password privately. Users must change it at first sign-in. Leaving this page clears the results.</p>
+</section></main>
+<script>
+const el = id => document.getElementById(id);
+const form = el('form');
+let bulk = false;
+let rows = [];
+let created = [];
+let busy = false;
+let unsaved = false;
+function lock(value) {
+  busy = value;
+  for (const control of document.querySelectorAll('button, input, select')) control.disabled = value;
+  el('submit').disabled = value || (bulk && !rows.some(row => !row.error && !row.status));
+}
+function message(text, error=false) {
+  el('message').textContent = text;
+  el('message').className = error ? 'error' : '';
+}
+function clearResults() {
+  if (unsaved && !confirm('Discard the temporary passwords?')) return false;
+  created = [];
+  unsaved = false;
+  el('download').hidden = el('note').hidden = true;
+  el('result').replaceChildren();
+  message('');
+  return true;
+}
+function changeMode(value) {
+  if (value === bulk || busy || !clearResults()) return;
+  bulk = value;
+  el('single').setAttribute('aria-pressed', String(!bulk));
+  el('bulk').setAttribute('aria-pressed', String(bulk));
+  el('individual').hidden = bulk;
+  el('importer').hidden = !bulk;
+  for (const input of el('individual').querySelectorAll('input')) input.required = !bulk;
+  el('file').value = '';
+  el('verified').checked = false;
+  rows = [];
+  el('report').replaceChildren();
+  el('submit').textContent = bulk ? 'Create students' : 'Create account';
+  lock(false);
+}
+el('single').onclick = () => changeMode(false);
+el('bulk').onclick = () => changeMode(true);
+async function post(action, body) {
+  const response = await fetch('/users/api/' + action, {
+    method:'POST', headers:{'X-Workspace':'users'}, body
+  });
+  if (!response.headers.get('content-type')?.includes('application/json'))
+    throw Error('Sign in again and check the last account before retrying.');
+  const data = await response.json();
+  if (!response.ok && ![400,409].includes(response.status))
+    throw Error(data.message || 'Request failed. Check the account before retrying.');
+  return data;
+}
+function preview() {
+  const table = document.createElement('table');
+  const header = table.createTHead().insertRow();
+  for (const name of ['Row','Student','Email','Status']) {
+    const th = document.createElement('th');
+    th.textContent = name;
+    header.append(th);
+  }
+  const body = table.createTBody();
+  for (const row of rows) {
+    const tr = body.insertRow();
+    tr.insertCell().textContent = row.row;
+    tr.insertCell().textContent = row.error ? '' : row.firstName + ' ' + row.lastName;
+    tr.insertCell().textContent = row.email || '';
+    row.cell = tr.insertCell();
+    row.cell.textContent = row.error || 'Ready';
+    if (row.error) row.cell.className = 'error';
+  }
+  el('report').replaceChildren(table);
+}
+el('file').onchange = async () => {
+  const file = el('file').files[0];
+  if (!clearResults()) { el('file').value=''; return; }
+  rows = [];
+  el('verified').checked = false;
+  el('report').replaceChildren();
+  lock(true);
+  try {
+    if (!file || !/\.xlsx$/i.test(file.name) || file.size > 2097152) throw Error('Select an .xlsx file up to 2 MB.');
+    const data = await post('preview',file);
+    if (!data.rows) throw Error(data.message);
+    rows = data.rows;
+    preview();
+    const count = rows.filter(row => !row.error).length;
+    message(count + ' ready · ' + (rows.length-count) + ' will be skipped');
+    el('submit').textContent = 'Create ' + count + ' students';
+  } catch (error) { message(error.message,true); }
+  finally { lock(false); }
+};
+form.onsubmit = async event => {
+  event.preventDefault();
+  if (busy || (!bulk && !clearResults())) return;
+  const pending = bulk ? rows.filter(row => !row.error && !row.status) : [Object.fromEntries(new FormData(form))];
+  lock(true);
+  try {
+    for (const [index,row] of pending.entries()) {
+      message('Creating ' + (index+1) + ' of ' + pending.length + '…');
+      const {firstName,lastName,email} = row;
+      const role = bulk ? 'student' : row.role;
+      const data = await post('create', JSON.stringify({firstName,lastName,email,role,verified:true}));
+      row.status = data.password ? 'Created' : data.message;
+      if (bulk) row.cell.textContent = row.status;
+      if (data.password) {
+        created.push([email.trim().toLowerCase(),data.password]);
+        unsaved = true;
+        el('note').hidden = false;
+        el('download').hidden = !bulk;
+        if (!bulk) {
+          const code = document.createElement('code');
+          code.textContent = data.password;
+          el('result').replaceChildren('Temporary password: ',code);
+          form.reset();
+        }
+      }
+      if (!bulk) message(data.password ? 'Created ' + email : row.status,!data.password);
+    }
+    if (bulk) message(created.length + ' created · ' + (rows.length-created.length) + ' skipped');
+  } catch (error) {
+    message(error.message,true);
+    if (bulk) el('submit').textContent = 'Resume import';
+  } finally { lock(false); }
+};
+el('download').onclick = () => {
+  const csv = ['Email,Temporary password',...created.map(pair=>pair.join(','))].join('\r\n');
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  link.download = 'temporary-student-logins.csv';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+  unsaved = false;
+};
+window.addEventListener('beforeunload', event => {
+  if (busy || unsaved) { event.preventDefault(); event.returnValue = true; }
+});
+</script></html>

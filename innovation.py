@@ -386,7 +386,12 @@ def public_url(app):
     return ""
 
 
+import accounts
+
+
 def application(env, start):
+    if env["PATH_INFO"] == "/users" or env["PATH_INFO"].startswith("/users/api/"):
+        return accounts.application(env, start)
     student = env.get("HTTP_X_FORWARDED_EMAIL")
     try:
         if not student:

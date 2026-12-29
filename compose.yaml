@@ -20,6 +20,9 @@ services:
     volumes:
       - innovation_data:/data
     environment:
+      LOGIN_ORIGIN: ${LOGIN_ORIGIN:?}
+      USER_ADMIN_EMAILS: ${USER_ADMIN_EMAILS:-support@xplain.in}
+      USER_ADMIN_SECRET: ${USER_ADMIN_SECRET:-}
       APP_ORIGIN: ${APP_ORIGIN:?}
       COOLIFY_API_URL: ${COOLIFY_API_URL:-}
       COOLIFY_TOKEN: ${COOLIFY_TOKEN:-}
