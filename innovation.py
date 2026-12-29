@@ -44,7 +44,7 @@ def next_slug(db, label):
 
 def provider(base, path, token, data=None, method=None):
     req = Request(base + path, data=json.dumps(data).encode() if data is not None else None,
-                  headers={"Authorization":"Bearer "+token,"Content-Type":"application/json"}, method=method)
+                  headers={"User-Agent": "DepartmentWorkspace/1.0 (+https://workspace.xplain.in)", "Authorization":"Bearer "+token,"Content-Type":"application/json"}, method=method)
     with urlopen(req, timeout=25) as response:
         return json.load(response)
 
@@ -162,7 +162,7 @@ def deployment_status(value):
 
 def application_status(base, resource, headers):
     def read(path):
-        with urlopen(Request(base + path, headers=headers), timeout=8) as response:
+        with urlopen(Request(base + path, headers={**headers, "User-Agent": "DepartmentWorkspace/1.0 (+https://workspace.xplain.in)"}), timeout=8) as response:
             return json.load(response)
 
     app = read("/applications/" + resource)
@@ -349,7 +349,7 @@ def deployed_apps():
         if not jobs:
             return 200, {"apps": []}
     req = Request(setting("COOLIFY_API_URL").rstrip("/") + "/applications",
-                  headers={"Authorization": "Bearer " + setting("COOLIFY_TOKEN")})
+                  headers={"User-Agent": "DepartmentWorkspace/1.0 (+https://workspace.xplain.in)", "Authorization": "Bearer " + setting("COOLIFY_TOKEN")})
     stale = False
     try:
         with urlopen(req, timeout=8) as response:
