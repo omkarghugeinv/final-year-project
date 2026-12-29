@@ -4,7 +4,10 @@ import json
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import zipfile
+from email.message import EmailMessage
 from http import HTTPStatus
 from pathlib import Path
 from urllib.error import HTTPError
@@ -75,6 +78,46 @@ def preview(content):
     return 200, {"rows": records}
 
 
+def welcome_email(recipient, role, password):
+    sender = os.getenv("SMTP_USER", "").strip()
+    app_password = os.getenv("SMTP_APP_PASSWORD", "")
+    if not sender or not app_password:
+        return "unconfigured"
+    try:
+        host = os.getenv("SMTP_HOST") or "smtp.gmail.com"
+        port = int(os.getenv("SMTP_PORT") or "465")
+        if host.lower() == "smtp.gmail.com":
+            app_password = app_password.replace(" ", "")
+        message = EmailMessage()
+        message["From"] = sender
+        message["To"] = recipient
+        message["Subject"] = "Your Department Workspace account"
+        message.set_content(
+            f"Your {role} account is ready.\n\n"
+            f"User ID: {recipient}\nTemporary password: {password}\n\n"
+            "1. Go to https://workspace.xplain.in/ and sign in with the details above.\n"
+            "2. On Update password, enter a new password in both fields and select Submit.\n"
+            "3. Use your new password for future sign-ins.\n\n"
+            "Keep this email private. If you did not expect this account, contact your department administrator."
+        )
+        context = ssl.create_default_context()
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, timeout=8, context=context)
+        else:
+            server = smtplib.SMTP(host, port, timeout=8)
+        try:
+            if port != 465:
+                server.starttls(context=context)
+            server.login(sender, app_password)
+            server.send_message(message, from_addr=sender, to_addrs=[recipient])
+        finally:
+            server.close()
+        return "sent"
+    except Exception:
+        # Account creation already succeeded. Never expose SMTP diagnostics or credentials.
+        return "unconfirmed"
+
+
 def provision(person, role):
     secret = os.environ.get("USER_ADMIN_SECRET", "")
     origin = os.environ.get("LOGIN_ORIGIN", "").rstrip("/")
@@ -113,7 +156,10 @@ def provision(person, role):
         send(path, {"enabled": True}, "PUT")
     except OSError:
         return 502, {"message": "Setup incomplete. Check this account in Keycloak before retrying."}
-    return 201, {"password": password}
+    delivery = welcome_email(person["email"], role, password)
+    if delivery == "sent":
+        return 201, {"delivery": delivery}
+    return 201, {"delivery": delivery, "password": password}
 
 
 def handle(env):

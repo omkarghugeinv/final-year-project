@@ -52,13 +52,13 @@ td,th{padding:8px;border-bottom:1px solid #dedde7;overflow-wrap:anywhere}
 <p>Use the first sheet with <b>First Name</b>, <b>Last Name</b>, <b>Email</b> in row 1. Up to 500 students, 2 MB. Existing accounts are skipped.</p>
 </div>
 <div id="report"></div>
-<label><input id="verified" type="checkbox" required> I verified that each email belongs to the named person.</label>
+<label><input id="verified" type="checkbox" required> I verified each address. Email login details to each new user.</label>
 <button id="submit">Create account</button>
 </form>
 <p id="message" role="status"></p>
 <div id="result"></div>
-<button id="download" hidden>Download temporary logins</button>
-<p id="note" hidden>Share each temporary password privately. Users must change it at first sign-in. Leaving this page clears the results.</p>
+<button id="download" hidden>Download unsent or unconfirmed logins</button>
+<p id="note" hidden>Share these logins privately if the email did not arrive. At first sign-in, enter a new password in both fields and select Submit. Leaving this page clears the results.</p>
 </section></main>
 <script>
 const el = id => document.getElementById(id);
@@ -167,7 +167,10 @@ form.onsubmit = async event => {
       const {firstName,lastName,email} = row;
       const role = bulk ? 'student' : row.role;
       const data = await post('create', JSON.stringify({firstName,lastName,email,role,verified:true}));
-      row.status = data.password ? 'Created' : data.message;
+      row.sent = data.delivery === 'sent';
+      row.status = row.sent ? 'Created · Email sent' : data.password
+        ? (data.delivery === 'unconfigured' ? 'Created · Email not configured' : 'Created · Email unconfirmed')
+        : data.message;
       if (bulk) row.cell.textContent = row.status;
       if (data.password) {
         created.push([email.trim().toLowerCase(),data.password]);
@@ -178,12 +181,19 @@ form.onsubmit = async event => {
           const code = document.createElement('code');
           code.textContent = data.password;
           el('result').replaceChildren('Temporary password: ',code);
-          form.reset();
         }
       }
-      if (!bulk) message(data.password ? 'Created ' + email : row.status,!data.password);
+      if (!bulk) {
+        if (row.sent || data.password) form.reset();
+        message(row.status + ' · ' + email, !row.sent);
+      }
     }
-    if (bulk) message(created.length + ' created · ' + (rows.length-created.length) + ' skipped');
+    if (bulk) {
+      const sent = rows.filter(row => row.sent).length;
+      const count = sent + created.length;
+      message(count + ' created · ' + sent + ' emailed · ' + created.length + ' need follow-up · ' +
+        (rows.length-count) + ' skipped', created.length > 0);
+    }
   } catch (error) {
     message(error.message,true);
     if (bulk) el('submit').textContent = 'Resume import';
