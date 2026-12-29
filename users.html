@@ -143,13 +143,16 @@ el('file').onchange = async () => {
   lock(true);
   try {
     if (!file || !/\.xlsx$/i.test(file.name) || file.size > 2097152) throw Error('Select an .xlsx file up to 2 MB.');
-    const data = await post('preview',file);
+    const bytes = await file.arrayBuffer().catch(() => {
+      throw Error('Could not read this workbook. Save it locally and select it again.');
+    });
+    const data = await post('preview',bytes);
     if (!data.rows) throw Error(data.message);
     rows = data.rows;
     preview();
     const count = rows.filter(row => !row.error).length;
     message(count + ' ready · ' + (rows.length-count) + ' will be skipped');
-    el('submit').textContent = 'Create ' + count + ' students';
+    el('submit').textContent = 'Create ' + count + (count === 1 ? ' student' : ' students');
   } catch (error) { message(error.message,true); }
   finally { lock(false); }
 };
